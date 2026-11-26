@@ -24,6 +24,7 @@
 #include "pulsar_models.h"
 
 #include <algorithm>
+#include <iterator>
 #include <utility>
 #include <map>
 #include <set>
@@ -73,8 +74,21 @@ bool IsIoMouseFb40(const PollContext& ctx) {
     return mouse && feature;
 }
 
-// Attack Shark R11 Ultra (PR #3297): receiver 3554:FB44 and cable 3554:FB43, same protocol; one entry.
-bool IsR11Ultra(USHORT vid, USHORT pid) { return vid == 0x3554 && (pid == 0xFB43 || pid == 0xFB44); }
+// Attack Shark R11 Ultra (PR #3297 and the fork's original driver): one logical mouse across USB modes.
+constexpr USHORT kR11Pids[] = { 0xFB44, 0xFB35, 0xF517, 0xFB43, 0xF516, 0xF515 };
+bool IsR11Ultra(USHORT vid, USHORT pid) {
+    return vid == 0x3554 && std::find(std::begin(kR11Pids), std::end(kR11Pids), pid) != std::end(kR11Pids);
+}
+bool IsR11Cable(USHORT pid) { return pid == 0xFB43 || pid == 0xF516 || pid == 0xF515; }
+bool IsR11Collection(const HidColl& c) {
+    return c.page() == 0xFF02 && c.usage() == 0x0002 && c.inLen() >= 17 && c.outLen() >= 17;
+}
+bool PreferR11Reading(const DeviceStatus& candidate, const DeviceStatus& current) {
+    bool fresh = !candidate.asleep && candidate.percent >= 0;
+    bool currentFresh = !current.asleep && current.percent >= 0;
+    if (fresh != currentFresh) return fresh;
+    return candidate.via == L"USB cable" && current.via != L"USB cable";
+}
 
 std::pair<USHORT, USHORT> KeyIds(USHORT vid, USHORT pid) {
     if (IsR11Ultra(vid, pid)) return { 0x3554, 0xFB44 };
@@ -100,7 +114,7 @@ bool IsCable(USHORT vid, USHORT pid) {
     // (pid lists in bbb.pulsar.gg/cMouse/cfg.json; 3510 = X2N CrazyLight verified).
     bool pulsar_cable = vid == 0x3710 && (pid >> 12) != 5;
     return (vid == 0x33E4 && GWolvesIsCable(pid)) || hecate_cable || pulsar_cable ||
-           (vid == 0x3554 && (pid == 0xF55E || pid == 0xFB43)) || IsVxeCable(vid, pid);
+           (vid == 0x3554 && (pid == 0xF55E || (IsR11Ultra(vid, pid) && IsR11Cable(pid)))) || IsVxeCable(vid, pid);
 }
 
 BYTE Checksum(const BYTE* b) {
@@ -163,6 +177,8 @@ void PollKysona(PollContext& ctx) {
     std::vector<std::wstring> seenNames;
     KysonaEntries live, off;  // off: answered "not connected" this poll (PR #145, see kysona_hide.h)
     static KysonaEntries lastLive;
+    DeviceStatus r11Best;
+    bool haveR11 = false;
     for (USHORT vendor : { (USHORT)0x3554, (USHORT)0x373B, (USHORT)0x3770, (USHORT)0x33E4, (USHORT)0x3710, (USHORT)0x35BB }) {
         for (auto [vid, pid] : ctx.Products(vendor)) {
             // ATK N9 Pro / N9 Ultra headsets speak a serial protocol (atk_serial.cpp) and the ATK 8K Nano
@@ -178,7 +194,8 @@ void PollKysona(PollContext& ctx) {
             // Kysona exposes a dedicated 17-byte collection; ATK / VXE receivers put report 08 in a
             // vendor collection that also carries larger reports. The checksummed reply filters out
             // anything that does not speak this protocol.
-            auto colls = ctx.Find(vid, pid, [](const HidColl& c) {
+            auto colls = ctx.Find(vid, pid, [=](const HidColl& c) {
+                if (IsR11Ultra(vid, pid)) return IsR11Collection(c);
                 return (c.outLen() == 17 && c.inLen() == 17) || (c.page() >= 0xFF00 && c.outLen() >= 17 && c.inLen() >= 17);
             });
             // The battery channel is FF02:0002 where it exists; try it before the other vendor collections.
@@ -195,12 +212,23 @@ void PollKysona(PollContext& ctx) {
                     answered = true;
                     s.connected = r[6] != 0;
                 }
-                if ((!answered || s.connected) && Query(d, 0x04, r)) {
+                bool batteryReply = false;
+                if (!answered || s.connected) {
+                    const int attempts = IsR11Ultra(vid, pid) ? 3 : 1;
+                    for (int attempt = 0; attempt < attempts; ++attempt) {
+                        if (Query(d, 0x04, r) && (!IsR11Ultra(vid, pid) || (r[2] == 0 && r[6] <= 100))) {
+                            batteryReply = true;
+                            break;
+                        }
+                    }
+                }
+                if (batteryReply) {
                     answered = battery = true;
                     s.connected = true;
                     if (r[6] <= 100) s.percent = r[6];
-                    s.charging = r[7] != 0;
-                    s.millivolts = (r[8] << 8) | r[9];
+                    s.charging = r[7] != 0 && (!IsR11Ultra(vid, pid) || s.percent < 100);
+                    int voltage = (r[8] << 8) | r[9];
+                    if (!IsR11Ultra(vid, pid) || (voltage >= 2500 && voltage <= 5000)) s.millivolts = voltage;
                 } else if (answered && s.connected) {
                     s.asleep = true;  // the receiver says online but the mouse did not answer: keep the last value
                 }
@@ -211,7 +239,7 @@ void PollKysona(PollContext& ctx) {
                 if (s.name.empty()) s.name = CleanName(HidProduct(*c), vid, pid);
                 s.kind = KindFromCollections(ctx.colls, vid, pid);
                 // IO 8K receivers also emulate a keyboard for control keys.
-                if (vid == 0x3554 && pid == 0xFB40) s.kind = DeviceKind::Mouse;
+                if ((vid == 0x3554 && pid == 0xFB40) || IsR11Ultra(vid, pid)) s.kind = DeviceKind::Mouse;
                 else if (s.kind == DeviceKind::Other) s.kind = DeviceKind::Mouse;
                 s.via = IsCable(vid, pid) ? L"USB cable" : L"2.4 GHz receiver";
                 s.graceSec = 1800;
@@ -221,6 +249,12 @@ void PollKysona(PollContext& ctx) {
                     ctx.Claim(vid, pid);
                     off[s.key] = s;
                     break;  // the other collections of this receiver would say the same
+                }
+                if (IsR11Ultra(vid, pid)) {
+                    ctx.Claim(vid, pid);
+                    if (!haveR11 || PreferR11Reading(s, r11Best)) r11Best = s;
+                    haveR11 = true;
+                    break;
                 }
                 // A mouse plugged in for charging can show up twice (cable + dongle); keep one.
                 bool dup = false;
@@ -237,6 +271,13 @@ void PollKysona(PollContext& ctx) {
                 break;
             }
         }
+    }
+    if (haveR11) {
+        // A silent sibling must not be rediscovered by generic HID or unsupported-device fallbacks.
+        for (USHORT pid : kR11Pids)
+            if (!ctx.Find(0x3554, pid, IsR11Collection).empty()) ctx.Claim(0x3554, pid);
+        ctx.Add(r11Best, 0x3554, 0xFB44);
+        live[r11Best.key] = ctx.out.back();
     }
     HideSilentKysona(live, off, lastLive, ctx.out);
 }

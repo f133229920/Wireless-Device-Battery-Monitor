@@ -12,6 +12,7 @@ std::deque<std::vector<BYTE>> pending;
 int opens = 0, writes = 0;
 BYTE level = 73, online = 1, charging = 0;
 bool respondBattery = true, badChecksum = false;
+USHORT silentPid = 0;
 
 BYTE Checksum(const std::vector<BYTE>& b) {
     unsigned sum = 0;
@@ -64,6 +65,7 @@ bool HidDev::Write(const std::vector<BYTE>& data, int) {
     ++writes;
     assert(data.size() == 17 && data[0] == 0x08 && data[16] == Checksum(data));
     assert(data[1] == 0x03 || data[1] == 0x04);
+    if (silentPid && c_.pid == silentPid) return true;
     if (data[1] == 0x04 && !respondBattery) return true;
 
     std::vector<BYTE> reply(17, 0);
@@ -144,5 +146,30 @@ int main() {
     assert(ctx.out.size() == 1 && ctx.out[0].asleep && ctx.out[0].percent < 0);
     respondBattery = true;
 
-    std::puts("Kysona IO FB40 receiver regression tests passed");
+    // R11 Ultra aliases from the fork share the upstream key; prefer a fresh cable reading.
+    auto checkR11 = [](const PollContext& p, const wchar_t* via) {
+        int count = 0;
+        for (const auto& s : p.out) {
+            if (!s.connected) continue;  // previous unrelated mouse may be explicitly hidden
+            ++count;
+            assert(s.key == L"kysona:3554:FB44" && s.name == L"Attack Shark R11 Ultra");
+            assert(s.kind == DeviceKind::Mouse && s.via == via && s.percent == 95);
+        }
+        assert(count == 1);
+    };
+    ctx = Poll({Mouse(0xFB44), Mouse(0xFB43), Mouse(0xFB35), Mouse(0xF517), Mouse(0xF516), Mouse(0xF515)});
+    checkR11(ctx, L"USB cable");
+    for (USHORT pid : {0xFB44, 0xFB43, 0xFB35, 0xF517, 0xF516, 0xF515})
+        assert(ctx.IsClaimed(0x3554, pid));
+    silentPid = 0xFB43;
+    ctx = Poll({Mouse(0xFB44), Mouse(0xFB43)});
+    checkR11(ctx, L"2.4 GHz receiver");
+    assert(ctx.IsClaimed(0x3554, 0xFB43));  // no generic duplicate from the silent cable
+    silentPid = 0;
+    ctx = Poll({Mouse(0xFB35)});
+    checkR11(ctx, L"2.4 GHz receiver");
+    ctx = Poll({Mouse(0xF516)});
+    checkR11(ctx, L"USB cable");
+
+    std::puts("Kysona IO FB40 and R11 Ultra regression tests passed");
 }
