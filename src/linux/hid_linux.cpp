@@ -293,6 +293,24 @@ bool HidDev::GetFeature(BYTE reportId, std::vector<BYTE>& out) {
     return ioctl(fd_, HIDIOCGFEATURE(out.size()), out.data()) >= 0;
 }
 
+bool HidDev::GetInputReport(BYTE reportId, std::vector<BYTE>& out) {
+    if (!ok() || !c_.inLen()) return false;
+#ifdef HIDIOCGINPUT
+    // hidraw's control request always includes the report ID byte, even for ID 0.
+    std::vector<BYTE> report(c_.inLen() + (reportId == 0 ? 1 : 0), 0);
+    report[0] = reportId;
+    int count = ioctl(fd_, HIDIOCGINPUT(report.size()), report.data());
+    if (count <= 0 || (size_t)count > report.size() || report[0] != reportId) return false;
+    report.resize((size_t)count);
+    out = std::move(report);
+    return true;
+#else
+    (void)reportId;
+    (void)out;
+    return false;  // older Linux headers do not expose the control request
+#endif
+}
+
 bool HidDev::GetFeatureByte(BYTE reportId, BYTE& value) {
     if (!ok() || !reportId || c_.featLen() < 2) return false;
     BYTE report[] = {reportId, 0xff};
