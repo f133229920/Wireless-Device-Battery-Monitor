@@ -30,11 +30,25 @@
 bool HidDev::GetInputReport(BYTE reportId, std::vector<BYTE>& out) {
     if (!ok() || !c_.inLen()) return false;
 #ifdef __linux__
-    out.assign(c_.inLen(), 0);
-    out[0] = reportId;
-    if (ioctl(fd_, HIDIOCGINPUT(out.size()), out.data()) >= 0) return true;
+    // hidraw control requests include the report-ID byte, even for an unnumbered report.
+    std::vector<BYTE> report(c_.inLen() + (reportId == 0 ? 1 : 0), 0);
+    report[0] = reportId;
+    int count = ioctl(fd_, HIDIOCGINPUT(report.size()), report.data());
+    if (count > 0 && (size_t)count <= report.size() && report[0] == reportId) {
+        report.resize((size_t)count);
+        out = std::move(report);
+        return true;
+    }
 #endif
-    return Read(out, 50) > 0;
+    // Keep upstream's interrupt-read fallback for numbered reports, but reject unrelated
+    // input. Read() strips a leading zero, so it cannot reliably preserve an ID-0 report.
+    std::vector<BYTE> input;
+    if (reportId != 0 && Read(input, 50) > 0 && !input.empty() &&
+        input[0] == reportId && input.size() <= c_.inLen()) {
+        out = std::move(input);
+        return true;
+    }
+    return false;
 }
 
 namespace {
